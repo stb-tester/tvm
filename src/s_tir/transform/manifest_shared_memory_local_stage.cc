@@ -78,6 +78,7 @@ class IntermediateStageRewriter {
     new_buffer_store.CopyOnWrite()->value = new_buffer_load;
     SBlock new_block = ffi::GetRef<SBlock>(block);
     new_block.CopyOnWrite()->body = std::move(new_buffer_store);
+    new_block.CopyOnWrite()->reads = {BufferRegionFromPoint(new_buffer, buffer_indices)};
 
     return {target_buffer, new_buffer, new_block, local_stage};
   }
