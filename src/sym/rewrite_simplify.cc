@@ -393,6 +393,47 @@ void RewriteSimplifier::Impl::Update(const Var& var, const PrimExpr& info, bool 
   var_map_[var] = info;
 }
 
+// (r + floordiv(x, y)) * y + floormod(x, y), with floordiv(x, y) any term of
+// the sum, as r * y + x.  E.g. a flattened index of position x in rows of y.
+static std::optional<PrimExpr> MergeFloorDivModTerms(const PrimExpr& a, const PrimExpr& b) {
+  prim::ExprDeepEqual equal;
+  for (int swap = 0; swap < 2; ++swap) {
+    const auto* mul = (swap ? b : a).as<prim::MulNode>();
+    const auto* mod = (swap ? a : b).as<prim::FloorModNode>();
+    if (mul == nullptr || mod == nullptr) continue;
+    PrimExpr sum;
+    if (equal(mul->b, mod->b)) {
+      sum = mul->a;
+    } else if (equal(mul->a, mod->b)) {
+      sum = mul->b;
+    } else {
+      continue;
+    }
+    std::vector<PrimExpr> terms{sum}, rest;
+    bool found = false;
+    while (!terms.empty()) {
+      PrimExpr t = terms.back();
+      terms.pop_back();
+      if (const auto* add = t.as<prim::AddNode>()) {
+        terms.push_back(add->b);
+        terms.push_back(add->a);
+        continue;
+      }
+      const auto* div = t.as<prim::FloorDivNode>();
+      if (!found && div != nullptr && equal(div->a, mod->a) && equal(div->b, mod->b)) {
+        found = true;
+      } else {
+        rest.push_back(t);
+      }
+    }
+    if (!found || rest.empty()) continue;
+    PrimExpr r = rest[0];
+    for (size_t i = 1; i < rest.size(); ++i) r = r + rest[i];
+    return r * mod->b + mod->a;
+  }
+  return std::nullopt;
+}
+
 UnchangedOr<PrimExpr> RewriteSimplifier::Impl::Mutate_(const prim::AddNode* op,
                                                        InplaceMode inplace_mode) {
   PrimExpr ret =
@@ -472,6 +513,10 @@ UnchangedOr<PrimExpr> RewriteSimplifier::Impl::Mutate_(const prim::AddNode* op,
         matches_one_of(floordiv(x, y) * y + floormod(x, y), y * floordiv(x, y) + floormod(x, y),
                        floormod(x, y) + floordiv(x, y) * y, floormod(x, y) + y * floordiv(x, y)),
         x);
+    if (auto merged = MergeFloorDivModTerms(op->a, op->b)) {
+      RecordRewrite();
+      return RecursiveRewrite(*merged, inplace_mode);
+    }
 
     TVM_TRY_REWRITE_IF(floordiv(floormod(x, c2) + c1, c2) + floordiv(x, c2), floordiv(x + c1, c2),
                        c2.Eval()->value > 0);
