@@ -6266,6 +6266,117 @@ def _get_convert_map():
     }
 
 
+
+def _fuse_gelu(graph):
+    """`graph`'s nodes, with the exported form of exact GELU,
+    0.5 * x * (1 + erf(x / sqrt(2))), as one Gelu node: its operands in
+    either order, x / sqrt(2) or x * (1 / sqrt(2)), and the 0.5 applied
+    to x, to the sum or to the product.  Only where the intermediate
+    results have no other use."""
+    from onnx import helper, numpy_helper  # pylint: disable=import-outside-toplevel
+
+    nodes = list(graph.node)
+    producer = {o: n for n in nodes for o in n.output}
+    uses = {}
+    for n in nodes:
+        for i in n.input:
+            uses[i] = uses.get(i, 0) + 1
+    for o in graph.output:
+        uses[o.name] = uses.get(o.name, 0) + 1
+    initializers = {i.name: i for i in graph.initializer}
+
+    def constant(name, value):
+        if name in initializers:
+            array = numpy_helper.to_array(initializers[name])
+        elif name in producer and producer[name].op_type == "Constant":
+            attrs = {a.name: a for a in producer[name].attribute}
+            if "value" not in attrs:
+                return False
+            array = numpy_helper.to_array(attrs["value"].t)
+        else:
+            return False
+        return (
+            array.size == 1
+            and array.dtype.kind == "f"
+            and abs(float(array.ravel()[0]) - value) <= 1e-6 * value
+        )
+
+    def single(name, op_type):
+        """The node of `op_type` that's the only producer of `name`, if its
+        output has no other use."""
+        node = producer.get(name)
+        if node is None or node.op_type != op_type or len(node.output) != 1:
+            return None
+        return node if uses.get(name, 0) == 1 else None
+
+    def binary(node, value):
+        """The non-constant operand of binary `node` whose other is `value`."""
+        if len(node.input) != 2:
+            return None
+        a, b = node.input
+        if constant(b, value):
+            return a
+        if constant(a, value):
+            return b
+        return None
+
+    def erf_sum(name):
+        """(x, nodes) if `name` is 1 + erf(x / sqrt(2))."""
+        add = single(name, "Add")
+        if add is None or len(add.input) != 2:
+            return None
+        for e, one in (add.input, add.input[::-1]):
+            erf = single(e, "Erf")
+            if erf is None or not constant(one, 1.0):
+                continue
+            scale = producer.get(erf.input[0])
+            if scale is None or uses.get(erf.input[0], 0) != 1:
+                continue
+            if scale.op_type == "Div" and constant(scale.input[1], math.sqrt(2)):
+                x = scale.input[0]
+            elif scale.op_type == "Mul":
+                x = binary(scale, math.sqrt(0.5))
+            else:
+                continue
+            if x is not None:
+                return x, [scale, erf, add]
+        return None
+
+    def gelu(node):
+        """(x, the pattern's nodes) if `node` is the pattern's last Mul."""
+        if node.op_type != "Mul" or len(node.input) != 2:
+            return None
+        for a, b in (node.input, node.input[::-1]):
+            # (x * (1 + erf(..))) * 0.5
+            inner = single(a, "Mul")
+            if inner is not None and constant(b, 0.5):
+                for p, q in (inner.input, inner.input[::-1]):
+                    m = erf_sum(q)
+                    if m and m[0] == p:
+                        return p, m[1] + [inner]
+            # (0.5 * x) * (1 + erf(..)) and x * ((1 + erf(..)) * 0.5)
+            m = erf_sum(b)
+            half = single(a, "Mul")
+            if m and half is not None and binary(half, 0.5) == m[0]:
+                return m[0], m[1] + [half]
+            half = single(b, "Mul")
+            if half is not None:
+                s = binary(half, 0.5)
+                m = s and erf_sum(s)
+                if m and m[0] == a:
+                    return a, m[1] + [half]
+        return None
+
+    fused, replaced = set(), {}
+    for node in nodes:
+        if id(node) in fused:
+            continue
+        m = gelu(node)
+        if m is not None and not any(id(n) in fused for n in m[1]):
+            fused.update(id(n) for n in m[1])
+            replaced[id(node)] = helper.make_node("Gelu", [m[0]], list(node.output), name=node.name)
+    return [replaced.get(id(n), n) for n in nodes if id(n) not in fused]
+
 class ONNXGraphImporter:
     """A helper class for handling Relax expression copying from pb2.GraphProto.
     Definition: https://github.com/onnx/onnx/blob/main/onnx/onnx.proto
@@ -6474,7 +6585,7 @@ class ONNXGraphImporter:
 
     def _construct_nodes(self, graph: onnx.onnx_ml_pb2.GraphProto):
         """Nodes are stored as directed acyclic graph."""
-        for node in graph.node:
+        for node in _fuse_gelu(graph):
             op_name = node.op_type
             attr = self._parse_attr(node.attribute)
             # Create and populate input list.

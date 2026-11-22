@@ -25,6 +25,7 @@ This file is a test script to test Relax ONNX frontend coverage.
 # Allow TVMScript expected IR to capture shape/dtype names used only in annotations.
 from __future__ import annotations
 
+import math
 from typing import Literal
 
 import numpy as np
@@ -3515,6 +3516,106 @@ def test_gelu_approximate():
     verify_unary("Gelu", [32, 32], attrs={"approximate": "tanh"}, opset=20)
     # Test Gelu with approximate="none" (default, same as standard Gelu)
     verify_unary("Gelu", [32, 32], attrs={"approximate": "none"}, opset=20)
+
+
+@pytest.mark.parametrize(
+    "variant",
+    ["div_mul_last", "mul_recip_half_first", "half_on_sum", "constant_nodes"],
+)
+def test_gelu_pattern(variant):
+    """The exported form of exact GELU, 0.5 * x * (1 + erf(x / sqrt(2))), imports as
+    relax.nn.gelu."""
+    shape = [2, 8]
+    inits = [
+        helper.make_tensor("sqrt2", TensorProto.FLOAT, [], [math.sqrt(2)]),
+        helper.make_tensor("rsqrt2", TensorProto.FLOAT, [], [math.sqrt(0.5)]),
+        helper.make_tensor("one", TensorProto.FLOAT, [], [1.0]),
+        helper.make_tensor("half", TensorProto.FLOAT, [], [0.5]),
+    ]
+    if variant == "div_mul_last":
+        nodes = [
+            helper.make_node("Div", ["x", "sqrt2"], ["d"]),
+            helper.make_node("Erf", ["d"], ["e"]),
+            helper.make_node("Add", ["e", "one"], ["a"]),
+            helper.make_node("Mul", ["x", "a"], ["m"]),
+            helper.make_node("Mul", ["m", "half"], ["y"]),
+        ]
+    elif variant == "mul_recip_half_first":
+        nodes = [
+            helper.make_node("Mul", ["rsqrt2", "x"], ["d"]),
+            helper.make_node("Erf", ["d"], ["e"]),
+            helper.make_node("Add", ["one", "e"], ["a"]),
+            helper.make_node("Mul", ["half", "x"], ["h"]),
+            helper.make_node("Mul", ["a", "h"], ["y"]),
+        ]
+    elif variant == "half_on_sum":
+        nodes = [
+            helper.make_node("Div", ["x", "sqrt2"], ["d"]),
+            helper.make_node("Erf", ["d"], ["e"]),
+            helper.make_node("Add", ["e", "one"], ["a"]),
+            helper.make_node("Mul", ["a", "half"], ["h"]),
+            helper.make_node("Mul", ["h", "x"], ["y"]),
+        ]
+    else:
+        nodes = [
+            helper.make_node("Constant", [], ["c2"], value=inits[0]),
+            helper.make_node("Constant", [], ["c1"], value=inits[2]),
+            helper.make_node("Constant", [], ["c05"], value=inits[3]),
+            helper.make_node("Div", ["x", "c2"], ["d"]),
+            helper.make_node("Erf", ["d"], ["e"]),
+            helper.make_node("Add", ["e", "c1"], ["a"]),
+            helper.make_node("Mul", ["x", "a"], ["m"]),
+            helper.make_node("Mul", ["m", "c05"], ["y"]),
+        ]
+        inits = []
+    graph = helper.make_graph(
+        nodes,
+        "gelu_pattern_test",
+        inputs=[helper.make_tensor_value_info("x", TensorProto.FLOAT, shape)],
+        outputs=[helper.make_tensor_value_info("y", TensorProto.FLOAT, shape)],
+        initializer=inits,
+    )
+    model = helper.make_model(graph, producer_name="gelu_pattern_test")
+    check_correctness(model)
+    ops = []
+    relax.analysis.post_order_visit(
+        from_onnx(model)["main"],
+        lambda e: ops.append(e.op.name) if isinstance(e, relax.Call) else None,
+    )
+    assert ops == ["relax.nn.gelu"]
+
+
+def test_gelu_pattern_shared_intermediate():
+    """Not fused when an intermediate result has another use."""
+    nodes = [
+        helper.make_node("Div", ["x", "sqrt2"], ["d"]),
+        helper.make_node("Erf", ["d"], ["e"]),
+        helper.make_node("Add", ["e", "one"], ["a"]),
+        helper.make_node("Mul", ["x", "a"], ["m"]),
+        helper.make_node("Mul", ["m", "half"], ["y"]),
+    ]
+    graph = helper.make_graph(
+        nodes,
+        "gelu_pattern_shared_test",
+        inputs=[helper.make_tensor_value_info("x", TensorProto.FLOAT, [8])],
+        outputs=[
+            helper.make_tensor_value_info("y", TensorProto.FLOAT, [8]),
+            helper.make_tensor_value_info("e", TensorProto.FLOAT, [8]),
+        ],
+        initializer=[
+            helper.make_tensor("sqrt2", TensorProto.FLOAT, [], [math.sqrt(2)]),
+            helper.make_tensor("one", TensorProto.FLOAT, [], [1.0]),
+            helper.make_tensor("half", TensorProto.FLOAT, [], [0.5]),
+        ],
+    )
+    model = helper.make_model(graph, producer_name="gelu_pattern_shared_test")
+    check_correctness(model)
+    ops = []
+    relax.analysis.post_order_visit(
+        from_onnx(model)["main"],
+        lambda e: ops.append(e.op.name) if isinstance(e, relax.Call) else None,
+    )
+    assert "relax.nn.gelu" not in ops
 
 
 def test_bias_gelu():
