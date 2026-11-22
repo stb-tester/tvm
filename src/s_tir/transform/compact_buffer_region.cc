@@ -503,6 +503,14 @@ class BufferAccessRegionCollector : public StmtExprVisitor {
         return is_loop_var(var.get()) ? ffi::WalkResult::Interrupt(ffi::VisitInterrupt(var))
                                       : ffi::WalkResult::Advance();
       };
+      if (!extent.as<IntImmNode>() && buffer.scope() != "global") {
+        // A thread's or block's tile of a buffer of symbolic size, e.g.
+        // min(4, n): allocate its constant upper bound, if there is one.
+        int64_t upperbound = dom_analyzer_->const_int_bound(extent)->max_value;
+        if (upperbound != sym::ConstIntBound::kPosInf) {
+          extent = IntImm(extent.ty(), upperbound);
+        }
+      }
       if (ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(extent, walkfn).has_value()) {
         // try estimate a constant upperbound on region's extent
         int64_t upperbound = dom_analyzer_->const_int_bound(extent)->max_value;
