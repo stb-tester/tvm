@@ -958,14 +958,15 @@ void CodeGenC::Dispatch_(const DeclBufferNode* op) {
 
   std::string scope = op->buffer.scope();
   alloc_storage_scope_[op->buffer.get()] = scope;
+  // Print the value first: a Let inside it prints its binding as a statement.
+  std::string value =
+      PrintExpr(Call(op->buffer.DataPointerType(), tirx::builtin::reinterpret(), {op->data}));
   this->PrintIndent();
   if (IsScopePartOfType()) {
     PrintStorageScope(scope, stream);
   }
   PrintType(op->buffer.DataPointerType(), stream);
-  stream << ' ' << AllocVarID(op->buffer.get()) << " = ";
-  PrintExpr(Call(op->buffer.DataPointerType(), tirx::builtin::reinterpret(), {op->data}), stream);
-  stream << ";\n";
+  stream << ' ' << AllocVarID(op->buffer.get()) << " = " << value << ";\n";
   RegisterHandleType(op->buffer.get(), op->buffer->dtype);
 }
 
