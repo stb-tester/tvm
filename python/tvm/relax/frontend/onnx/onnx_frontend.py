@@ -3883,7 +3883,11 @@ class Resize(OnnxOpConverter):
             sizes = []
 
             for i, dim in enumerate(x.ty.shape):
-                sizes.append((scales[i] * dim).astype("int64"))
+                if float(scales[i]).is_integer():
+                    # Integer arithmetic, so that a symbolic `dim` can be simplified.
+                    sizes.append(dim * int(scales[i]))
+                else:
+                    sizes.append((scales[i] * dim).astype("int64"))
             sizes = sizes[2:]
         else:
             if isinstance(sizes, tvm.ir.GenericConst):
