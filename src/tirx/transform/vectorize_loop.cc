@@ -456,8 +456,8 @@ class Vectorizer : public StmtExprMutator {
   using StmtExprMutator::Mutate;
   using StmtExprMutator::Mutate_;
 
-  Vectorizer(Var var, PrimExpr var_lanes, Target target)
-      : var_(var), var_lanes_(var_lanes), target_(target) {
+  Vectorizer(Var var, PrimExpr var_lanes, Target target, bool checked = false)
+      : var_(var), var_lanes_(var_lanes), checked_(checked), target_(target) {
     PrimType var_ty = var->ty.as_or_throw<PrimType>();
     ramp_ = prim::Ramp(IntImm(var_ty, 0), IntImm(var_ty, 1), var_lanes);
     VarRemapSet(var_, ramp_);
@@ -468,6 +468,7 @@ class Vectorizer : public StmtExprMutator {
   UnchangedOr<ffi::Any> Mutate(ffi::AnyView value, InplaceMode inplace_mode) final {
     if (const auto* stmt = value.as<StmtNode>()) {
       TVM_FFI_ICHECK(!need_scalarize_);
+      if (auto checked = CheckedSelectStore(stmt)) return ffi::Any(*checked);
       auto result = StmtExprMutator::Mutate(value, InplaceMode::kDisallow);
       if (need_scalarize_) {
         need_scalarize_ = false;
@@ -476,6 +477,26 @@ class Vectorizer : public StmtExprMutator {
       return result;
     }
     return StmtExprMutator::Mutate(value, InplaceMode::kDisallow);
+  }
+
+  // With pragma_vectorize_checked, a store of if_then_else(c, a, b) whose
+  // condition depends on the lane: the vector store of a if c holds for all
+  // lanes, else the scalar code.
+  std::optional<Stmt> CheckedSelectStore(const StmtNode* stmt) {
+    const auto* store = ffi::GetRef<Stmt>(stmt).as<BufferStoreNode>();
+    if (!checked_ || store == nullptr || !var_lanes_.as<IntImmNode>()) return std::nullopt;
+    const auto* call = store->value.as<CallNode>();
+    if (call == nullptr || !call->op.same_as(prim::builtin::if_then_else())) return std::nullopt;
+    PrimExpr cond = call->args[0].as_or_throw<PrimExpr>();
+    PrimExpr vcond = this->Mutate(cond).ValueOrUnchanged(cond);
+    bool scalarize = need_scalarize_;
+    need_scalarize_ = false;
+    if (scalarize || !vcond.ty().IsFixedLengthVector()) return std::nullopt;
+    auto fast = ffi::make_object<BufferStoreNode>(*store);
+    fast->value = call->args[1].as_or_throw<PrimExpr>();
+    Stmt fast_stmt = BufferStore(fast);
+    Stmt vectorized = this->Mutate(fast_stmt).ValueOrUnchanged(fast_stmt);
+    return IfThenElse(AllLanes(cond), vectorized, Scalarize(ffi::GetRef<Stmt>(stmt)));
   }
 
   UnchangedOr<Expr> Mutate_(const OpaqueExprNode* op, InplaceMode inplace_mode) final {
@@ -828,6 +849,42 @@ class Vectorizer : public StmtExprMutator {
     bool vectorizable = optional_op && op_vectorizable_.get(optional_op.value(), false) &&
                         !ret_ty.IsScalableVector();
 
+    if (!vectorizable && checked_ && optional_op && var_lanes_.as<IntImmNode>() &&
+        op_effect_.get(optional_op.value(), static_cast<TCallEffectKind>(
+                                                CallEffectKind::kOpaque)) ==
+            static_cast<TCallEffectKind>(CallEffectKind::kPure)) {
+      // With pragma_vectorize_checked, a pure op that has no vector form:
+      // call it per lane, rather than scalarizing the whole statement.
+      ffi::Array<PrimExpr> args;
+      int lanes = 0;
+      for (const Expr& arg : op->args) {
+        auto prim_arg = arg.as<PrimExpr>();
+        if (!prim_arg) {
+          lanes = -1;
+          break;
+        }
+        PrimExpr a = this->Mutate(prim_arg.value()).ValueOrUnchanged(prim_arg.value());
+        if (a.ty().IsScalableVector()) {
+          lanes = -1;
+          break;
+        }
+        if (a.ty().IsFixedLengthVector()) lanes = a.ty().lanes();
+        args.push_back(a);
+      }
+      if (lanes > 0) {
+        ffi::Array<PrimExpr> elems;
+        for (int i = 0; i < lanes; ++i) {
+          ffi::Array<Expr> lane_args;
+          for (const PrimExpr& a : args) {
+            lane_args.push_back(a.ty().IsFixedLengthVector()
+                                    ? prim::Shuffle::ExtractElement(a, i)
+                                    : a);
+          }
+          elems.push_back(Call(ret_ty, op->op, lane_args, op->attrs, {}, op->span));
+        }
+        return prim::Shuffle::Concat(elems);
+      }
+    }
     if (!vectorizable) {
       // Cannot vectorize this op
       ffi::Array<Expr> new_args;
@@ -1109,6 +1166,12 @@ class Vectorizer : public StmtExprMutator {
       }
     }
 
+    if (checked_ && !cond_need_scalarize && condition.ty().IsFixedLengthVector() &&
+        !else_case.has_value() && var_lanes_.as<IntImmNode>()) {
+      // With pragma_vectorize_checked: the vector code if all lanes are active,
+      // else the scalar code.
+      return IfThenElse(AllLanes(op->condition), then_case, Scalarize(ffi::GetRef<Stmt>(op)));
+    }
     if (cond_need_scalarize || condition.ty().IsScalableVector() ||
         condition.ty().IsFixedLengthVector()) {
       return Scalarize(ffi::GetRef<Stmt>(op));
@@ -1154,6 +1217,61 @@ class Vectorizer : public StmtExprMutator {
       }
     }
   }
+  // Whether `condition` (of var_) holds for all lanes.
+  PrimExpr AllLanes(const PrimExpr& condition) {
+    PrimType var_ty = var_->ty.as_or_throw<PrimType>();
+    int n_lanes = var_lanes_.as<IntImmNode>()->value.as<int>().value();
+    std::vector<PrimExpr> conjuncts{condition};
+    PrimExpr all_lanes;
+    while (!conjuncts.empty()) {
+      PrimExpr cond = conjuncts.back();
+      conjuncts.pop_back();
+      if (const auto* a = cond.as<prim::AndNode>()) {
+        conjuncts.push_back(a->b);
+        conjuncts.push_back(a->a);
+        continue;
+      }
+      std::vector<PrimExpr> lanes;
+      for (int i = 0; i < n_lanes; ++i) {
+        auto substituter = ffi::make_object<StmtExprMutator>();
+        substituter->VarRemapSet(var_, IntImm(var_ty, i));
+        lanes.push_back(substituter->Mutate(cond).ValueOrUnchanged(cond));
+      }
+      // For a comparison whose sides' difference changes by a constant from
+      // lane to lane, only the lane where it's strictest.
+      auto difference = [](const PrimExpr& e, int* sign) -> PrimExpr {
+        if (const auto* c = e.as<prim::LTNode>()) return *sign = 1, c->a - c->b;
+        if (const auto* c = e.as<prim::LENode>()) return *sign = 1, c->a - c->b;
+        if (const auto* c = e.as<prim::GTNode>()) return *sign = -1, c->a - c->b;
+        if (const auto* c = e.as<prim::GENode>()) return *sign = -1, c->a - c->b;
+        return *sign = 0, PrimExpr();
+      };
+      int sign = 0, strictest = 0;
+      bool constant_steps = difference(lanes[0], &sign).defined();
+      for (int i = 1; i < n_lanes && constant_steps; ++i) {
+        PrimExpr step = analyzer_->Simplify(difference(lanes[i], &sign) -
+                                            difference(lanes[strictest], &sign));
+        const auto* c = step.as<IntImmNode>();
+        constant_steps = c != nullptr;
+        if (constant_steps && (sign > 0 ? c->value > 0 : c->value < 0)) strictest = i;
+      }
+      if (constant_steps) lanes = {lanes[strictest]};
+      std::vector<PrimExpr> distinct;
+      for (const PrimExpr& lane : lanes) {
+        PrimExpr simple = analyzer_->Simplify(lane);
+        if (std::none_of(distinct.begin(), distinct.end(), [&](const PrimExpr& d) {
+              return prim::ExprDeepEqual()(d, simple);
+            })) {
+          distinct.push_back(simple);
+        }
+      }
+      for (const PrimExpr& lane : distinct) {
+        all_lanes = all_lanes.defined() ? (all_lanes && lane) : lane;
+      }
+    }
+    return all_lanes;
+  }
+
   // scalarize the statment
   Stmt Scalarize(Stmt stmt) {
     PrimType var_ty = var_->ty.as_or_throw<PrimType>();
@@ -1173,12 +1291,15 @@ class Vectorizer : public StmtExprMutator {
   Var var_;
   // the lanes.
   PrimExpr var_lanes_;
+  // whether lane-dependent guards get a run-time checked vector fast path.
+  bool checked_{false};
   // ramp representing the var.
   PrimExpr ramp_;
   // flag to mark requirment of scalarization.
   bool need_scalarize_{false};
   // vectorizable property
   OpAttrMap<TVectorizable> op_vectorizable_ = Op::GetAttrMap<TVectorizable>("TVectorizable");
+  OpAttrMap<TCallEffectKind> op_effect_ = Op::GetAttrMap<TCallEffectKind>("TCallEffectKind");
   /*! \brief The current target context. */
   Target target_;
 
@@ -1323,7 +1444,7 @@ class LoopVectorizer : public StmtExprMutator {
         TVM_FFI_ICHECK(is_scalable_expr && TargetHasVLA(target_))
             << "Failed to vectorize loop with extent " << op->extent << " for target " << target_;
       }
-      return ffi::make_object<Vectorizer>(op->loop_var, op->extent, target_)
+      return ffi::make_object<Vectorizer>(op->loop_var, op->extent, target_, checked_)
           ->Mutate(op->body, inplace_mode)
           .ValueOrUnchanged(op->body);
     } else {
@@ -1332,6 +1453,13 @@ class LoopVectorizer : public StmtExprMutator {
   }
 
   UnchangedOr<Stmt> Mutate_(const AttrStmtNode* op, InplaceMode inplace_mode) final {
+    if (op->attr_key == "pragma_vectorize_checked") {
+      bool previous = checked_;
+      checked_ = true;
+      auto result = StmtExprMutator::Mutate_(op, inplace_mode);
+      checked_ = previous;
+      return result;
+    }
     if (op->attr_key == tvm::attr::kTarget) {
       Target previous_target = target_;
       target_ = op->node.as<Target>().value();
@@ -1377,6 +1505,7 @@ class LoopVectorizer : public StmtExprMutator {
     return this->Mutate(loop, InplaceMode::kDisallow).ValueOrUnchanged(loop);
   }
 
+  bool checked_{false};
   Target target_ = Target::Current();
 };
 

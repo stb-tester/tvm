@@ -30,6 +30,8 @@
 #include <cctype>
 #include <iomanip>
 #include <limits>
+#include <numeric>
+#include <unordered_set>
 
 #include "../../sym/pattern_match.h"
 #include "../../tirx/ir/buffer_common.h"
@@ -44,6 +46,10 @@ using namespace tirx;
 void CodeGenC::Init(bool output_ssa) { print_ssa_form_ = output_ssa; }
 
 void CodeGenC::InitFuncState(const PrimFunc& f) {
+  scalar_params_.clear();
+  for (const Var& param : f->params) {
+    if (!param->ty.as<PointerTypeNode>()) scalar_params_.insert(param.get());
+  }
   alloc_storage_scope_.clear();
   handle_data_type_.clear();
   pointer_offset_vars_.clear();
@@ -441,6 +447,77 @@ void CodeGenC::PrintVecElemStore(const std::string& vec, const PrimType& t, int 
                                  const std::string& value) {
   this->PrintIndent();
   stream << vec << ".s" << std::hex << i << " = " << value << ";\n" << std::dec;
+}
+
+std::string CodeGenC::CheckedVecAddress(const VarNode* buffer, const PrimType& elem_type,
+                                        PrimExpr base, int lanes) {
+  if (vectorize_checked_ == 0 || !HandleTypeMatch(buffer, elem_type)) return "";
+  sym::Analyzer analyzer;
+  sym::ModularSet me = analyzer->modular_set(base);
+  if (me->coeff % lanes == 0 && me->base % lanes == 0) return "";
+  int mask = lanes * elem_type.bits() / 8 - 1;
+  // If the buffer is aligned and each term of `base` that isn't a known
+  // multiple of `lanes` has a factor of scalar parameters that makes it one,
+  // the check depends only on those, the same for the whole kernel.
+  std::ostringstream os;
+  os << "(((size_t)" << GetVarID(buffer) << " & " << mask << ") == 0";
+  std::unordered_set<std::string> seen;
+  std::vector<PrimExpr> terms{base};
+  while (!terms.empty()) {
+    PrimExpr t = terms.back();
+    terms.pop_back();
+    if (const auto* add = t.as<prim::AddNode>()) {
+      terms.push_back(add->a);
+      terms.push_back(add->b);
+      continue;
+    }
+    if (const auto* sub = t.as<prim::SubNode>()) {
+      terms.push_back(sub->a);
+      terms.push_back(sub->b);
+      continue;
+    }
+    sym::ModularSet mt = analyzer->modular_set(t);
+    if (std::gcd(mt->coeff, mt->base) % lanes == 0) continue;
+    std::vector<PrimExpr> factors{t}, rest;
+    PrimExpr uniform;
+    while (!factors.empty()) {
+      PrimExpr f = factors.back();
+      factors.pop_back();
+      if (const auto* mul = f.as<prim::MulNode>()) {
+        factors.push_back(mul->a);
+        factors.push_back(mul->b);
+        continue;
+      }
+      ffi::Array<Var> vars = UndefinedVars(f);
+      bool is_uniform = !vars.empty() && std::all_of(vars.begin(), vars.end(), [&](const Var& v) {
+        return scalar_params_.count(v.get());
+      });
+      if (!uniform.defined() && is_uniform) {
+        uniform = f;
+      } else {
+        rest.push_back(f);
+      }
+    }
+    if (!uniform.defined()) {
+      std::ostringstream full;
+      full << "(((size_t)(" << GetVarID(buffer) << " + " << PrintExpr(base) << ") & " << mask
+           << ") == 0)";
+      return full.str();
+    }
+    int64_t g = 0;
+    if (!rest.empty()) {
+      PrimExpr r = rest[0];
+      for (size_t i = 1; i < rest.size(); ++i) r = r * rest[i];
+      sym::ModularSet mr = analyzer->modular_set(r);
+      g = std::gcd(mr->coeff, mr->base);
+    }
+    int64_t need = lanes / std::gcd(g == 0 ? 1 : g, static_cast<int64_t>(lanes));
+    std::ostringstream c;
+    c << " && ((" << PrintExpr(uniform) << ") % " << need << " == 0)";
+    if (seen.insert(c.str()).second) os << c.str();
+  }
+  os << ")";
+  return os.str();
 }
 
 std::string CodeGenC::GetVecLoad(const PrimType& t, const VarNode* buffer, PrimExpr base) {
@@ -996,8 +1073,11 @@ void CodeGenC::Dispatch_(const TensorLoadNode* op, std::ostream& os) {  // NOLIN
     }
   } else {
     bool can_vector_load = false;
+    std::string checked_address;
     sym::PVar<PrimExpr> base;
     if (sym::ramp(base, 1, value_ty.lanes()).Match(index)) {
+      checked_address = CheckedVecAddress(buffer_var.get(), value_ty.WithLanes(1), base.Eval(),
+                                          value_ty.lanes());
       const prim::RampNode* ramp = index.as<prim::RampNode>();
       TVM_FFI_ICHECK(ramp);
       sym::ModularSet me = sym::Analyzer()->modular_set(ramp->base);
@@ -1042,7 +1122,14 @@ void CodeGenC::Dispatch_(const TensorLoadNode* op, std::ostream& os) {  // NOLIN
         value_temp << ']';
         PrintVecElemLoadExpr(op->ty.as_or_throw<PrimType>(), i, value_temp.str(), svalue_expr);
       }
-      os << svalue_expr.str();
+      if (!checked_address.empty() && !value_ty.MatchesCode(DLDataTypeCode::kDLFloat4_e2m1fn)) {
+        os << "(" << checked_address << " ? "
+           << GetVecLoad(op->ty.as_or_throw<PrimType>(),
+                         op->source.as_or_throw<tvm::tirx::BufferVar>().get(), base.Eval())
+           << " : " << svalue_expr.str() << ")";
+      } else {
+        os << svalue_expr.str();
+      }
     }
   }
 }
@@ -1063,10 +1150,37 @@ void CodeGenC::Dispatch_(const BufferStoreNode* op) {
   } else {
     sym::PVar<PrimExpr> base;
 
-    if (sym::ramp(base, 1, value_ty.lanes()).Match(index_expr) &&
-        value_ty.code() != DLDataTypeCode::kDLFloat4_e2m1fn) {
+    std::string checked_address;
+    bool is_ramp = sym::ramp(base, 1, value_ty.lanes()).Match(index_expr) &&
+                   value_ty.code() != DLDataTypeCode::kDLFloat4_e2m1fn;
+    if (is_ramp) {
+      checked_address = CheckedVecAddress(op->buffer.get(), value_ty.WithLanes(1), base.Eval(),
+                                          value_ty.lanes());
+    }
+    if (is_ramp && checked_address.empty()) {
       std::string value = this->PrintExpr(op->value);
       this->PrintVecStore(op->buffer.get(), value_ty, base.Eval(), value);
+    } else if (is_ramp) {
+      int vec_scope = BeginScope();
+      std::string value = SSAGetID(PrintExpr(op->value), op->value.ty());
+      this->PrintIndent();
+      stream << "if (" << checked_address << ") {\n";
+      this->PrintVecStore(op->buffer.get(), value_ty, base.Eval(), value);
+      this->PrintIndent();
+      stream << "} else {\n";
+      std::string index = SSAGetID(PrintExpr(index_expr), index_expr.ty());
+      std::string vid = GetVarID(buffer_var.get());
+      for (int i = 0; i < value_ty.lanes(); ++i) {
+        this->PrintIndent();
+        stream << vid << '[';
+        PrintVecElemLoad(index, index_expr.ty(), i, stream);
+        stream << "] = ";
+        PrintVecElemLoad(value, op->value.ty(), i, stream);
+        stream << ";\n";
+      }
+      this->PrintIndent();
+      stream << "}\n";
+      this->EndScope(vec_scope);
     } else {
       // The assignment below introduces side-effect, and the resulting value cannot
       // be reused across multiple expression, thus a new scope is needed
@@ -1296,6 +1410,11 @@ void CodeGenC::Dispatch_(const AttrStmtNode* op) {
     const StringImmNode* value = op->value.as<StringImmNode>();
     TVM_FFI_ICHECK(value != nullptr);
     decl_stream << value->value;
+  } else if (op->attr_key == "pragma_vectorize_checked") {
+    ++vectorize_checked_;
+    this->PrintStmt(op->body);
+    --vectorize_checked_;
+    return;
   }
   this->PrintStmt(op->body);
 }

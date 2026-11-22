@@ -342,6 +342,13 @@ class CodeGenC : public tirx::ExprFunctor<void(const Expr&, std::ostream&)>,
   std::string restrict_keyword_{""};
   /*! \brief the storage scope of allocation */
   std::unordered_map<const VarNode*, std::string> alloc_storage_scope_;
+  /*! \brief Depth of pragma_vectorize_checked scopes. */
+  int vectorize_checked_{0};
+  /*! \brief The current function's scalar parameters. */
+  std::unordered_set<const VarNode*> scalar_params_;
+  /*! \brief The condition that `buffer` + `base` is aligned, if run-time alignment checks apply. */
+  std::string CheckedVecAddress(const VarNode* buffer, const PrimType& elem_type, PrimExpr base,
+                                int lanes);
   /*! \brief the data type of allocated buffers */
   std::unordered_map<const VarNode*, PrimType> handle_data_type_;
   /*! \brief Handle vars whose address_of(buffer[index]) should print as ptr + index. */
